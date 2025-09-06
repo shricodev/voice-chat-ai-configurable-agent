@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { OpenAIToolSet } from "composio-core";
 import { Alias } from "@/lib/alias-store";
 import {
   SystemMessage,
@@ -10,13 +9,15 @@ import {
 } from "@langchain/core/messages";
 import { ChatOpenAI } from "@langchain/openai";
 import { messageSchema } from "@/lib/validators/message";
-import { ChatCompletionMessageToolCall } from "openai/resources/chat/completions.mjs";
-import { v4 as uuidv4 } from "uuid";
 import { CONFIG, SYSTEM_MESSAGES } from "@/lib/constants";
 import { handleApiError, logError } from "@/lib/error-handler";
+import { Composio } from "@composio/core";
+import { OpenAIProvider } from "@composio/openai";
+import { v4 as uuidv4 } from "uuid";
 
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const COMPOSIO_API_KEY = process.env.COMPOSIO_API_KEY;
+const COMPOSIO_USER_ID = process.env.COMPOSIO_USER_ID;
 
 if (!OPENAI_API_KEY) {
   throw new Error("OPENAI_API_KEY environment variable is not set");
@@ -26,12 +27,20 @@ if (!COMPOSIO_API_KEY) {
   throw new Error("COMPOSIO_API_KEY environment variable is not set");
 }
 
+if (!COMPOSIO_USER_ID) {
+  throw new Error("COMPOSIO_USER_ID environment variable is not set");
+}
+
+const composio = new Composio({
+  apiKey: COMPOSIO_API_KEY,
+  provider: new OpenAIProvider(),
+});
+
 const llm = new ChatOpenAI({
   model: CONFIG.OPENAI_MODEL,
   apiKey: OPENAI_API_KEY,
   temperature: 0,
 });
-const toolset = new OpenAIToolSet({ apiKey: COMPOSIO_API_KEY });
 
 export async function POST(req: NextRequest) {
   try {
@@ -200,7 +209,12 @@ async function executeToolCallingLogic(
     `Fetching Composio tools for apps: ${composioAppNames.join(", ")}...`,
   );
 
-  const tools = await toolset.getTools({ apps: [...composioAppNames] });
+  // COMPOSIO_USER_ID is always going to be available if we've reached this
+  // line of code because of our validation at the top.
+  const tools = await composio.tools.get(COMPOSIO_USER_ID!, {
+    toolkits: composioAppNames,
+  });
+
   if (!tools || tools.length === 0) {
     console.warn("No tools found from Composio for the specified apps.");
     return `I couldn't find any actions for ${targetApps.join(" and ")}. Please
@@ -228,25 +242,25 @@ check your Composio connections.`;
       return llmResponse.text;
     }
 
-    // totalToolsUsed += toolCalls.length;
     const toolOutputs: ToolMessage[] = [];
 
     for (const toolCall of toolCalls) {
-      const composioToolCall: ChatCompletionMessageToolCall = {
-        id: toolCall.id || uuidv4(),
-        type: "function",
-        function: {
-          name: toolCall.name,
-          arguments: JSON.stringify(toolCall.args),
-        },
-      };
-
       try {
-        const executionResult = await toolset.executeToolCall(composioToolCall);
+        const executionResult = await composio.tools.execute(toolCall.name, {
+          userId: COMPOSIO_USER_ID!,
+          arguments: {
+            ...toolCall.args,
+          },
+        });
+
+        const content = executionResult.successful
+          ? JSON.stringify(executionResult.data ?? {}, null, 2)
+          : `Error: ${executionResult.error || "Unknown error"}`;
+
         toolOutputs.push(
           new ToolMessage({
-            content: executionResult,
-            tool_call_id: toolCall.id!,
+            content,
+            tool_call_id: toolCall.id || uuidv4(),
           }),
         );
       } catch (error) {
